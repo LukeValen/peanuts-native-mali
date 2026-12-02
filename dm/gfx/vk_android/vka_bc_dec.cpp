@@ -3,6 +3,8 @@
 #include "vka_bc_dec.h"
 #include "bc_decoder.h"
 #include <vector>
+#include <thread>
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 
@@ -49,7 +51,7 @@ extern "C" int vka_bc_dst_bpp(int nvn_format) {
     }
 }
 
-extern "C" int vka_bc_decode(int nvn_format, const uint8_t *src, uint8_t *dst, uint32_t width, uint32_t height) {
+static int bc_decode_st(int nvn_format, const uint8_t *src, uint8_t *dst, uint32_t width, uint32_t height) {
     if (!vka_bc_is_bcn(nvn_format) || !dst || width == 0 || height == 0) return -1;
 
     const uint32_t grid_w = (width + 3) / 4;
@@ -170,5 +172,33 @@ extern "C" int vka_bc_decode(int nvn_format, const uint8_t *src, uint8_t *dst, u
             }
         }
     }
+    return 0;
+}
+
+// STRATO: decodifica imagens grandes em varias threads (faixas de linhas de blocos 4x4, independentes entre si)
+extern "C" int vka_bc_decode(int nvn_format, const uint8_t *src, uint8_t *dst, uint32_t width, uint32_t height) {
+    if (!vka_bc_is_bcn(nvn_format) || !src || !dst || width == 0 || height == 0)
+        return bc_decode_st(nvn_format, src, dst, width, height);
+    const uint64_t pixels = (uint64_t)width * height;
+    unsigned nt = std::min(std::thread::hardware_concurrency(), 8u);
+    const uint32_t grid_w = (width + 3) / 4, grid_h = (height + 3) / 4;
+    if (pixels < (1u << 20) || nt < 2 || grid_h < 8)
+        return bc_decode_st(nvn_format, src, dst, width, height);
+    if (nt > grid_h) nt = grid_h;
+    const bool half = nvn_format == 0x41 || nvn_format == 0x42 || nvn_format == 0x45 || nvn_format == 0x46 || nvn_format == 0x49 || nvn_format == 0x4A;
+    const uint64_t block_bytes = half ? 8 : 16;
+    const uint64_t dbpp = (uint64_t)vka_bc_dst_bpp(nvn_format);
+    const uint32_t rows_per = (grid_h + nt - 1) / nt;
+    std::vector<std::thread> th;
+    for (unsigned t = 0; t < nt; ++t) {
+        const uint32_t by0 = t * rows_per;
+        if (by0 >= grid_h) break;
+        const uint32_t by1 = std::min(grid_h, by0 + rows_per);
+        const uint32_t h = std::min(height, by1 * 4) - by0 * 4;
+        const uint8_t *s0 = src + (uint64_t)by0 * grid_w * block_bytes;
+        uint8_t *d0 = dst + (uint64_t)by0 * 4 * width * dbpp;
+        th.emplace_back([=]() { bc_decode_st(nvn_format, s0, d0, width, h); });
+    }
+    for (auto &x : th) x.join();
     return 0;
 }
